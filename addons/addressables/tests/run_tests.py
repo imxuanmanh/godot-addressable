@@ -107,7 +107,7 @@ texture = ExtResource("2")
 
 
 # Compile/run the bridge independently with the matching Godot.NET SDK and .NET 8.
-def test_dotnet(godot: Path, catalog: dict) -> None:
+def test_dotnet(godot: Path, catalog: dict, content_root: str) -> None:
     version = subprocess.run([str(godot), "--version"], capture_output=True,
                              text=True, check=True, timeout=15).stdout.strip().split(".")[:3]
     assert len(version) == 3 and all(part.isdigit() for part in version), "Expected a numeric engine version"
@@ -116,6 +116,7 @@ def test_dotnet(godot: Path, catalog: dict) -> None:
     make_project(project, enabled=True, with_dotnet=True)
     fixtures(project)
     (project / "catalog.json").write_text(json.dumps(catalog), encoding="utf-8")
+    (project / "content_root.txt").write_text(content_root, encoding="utf-8")
     shutil.copyfile(ADDON / "tests" / "BridgeSuite.cs.txt", project / "BridgeSuite.cs")
     (project / "BridgeTests.csproj").write_text(
         f'<Project Sdk="Godot.NET.Sdk/{sdk_version}"><PropertyGroup>'
@@ -323,12 +324,12 @@ def main() -> None:
             RESULTS.append({"stage": "checked export rejects stale content", "status": "passed"})
         finally:
             (source / "fixtures" / "a.svg").write_bytes(original)
+        if "mono" in godot.name.lower():
+            test_dotnet(godot, catalog, root)
     finally:
         server.shutdown()
         server.server_close()
         worker.join(timeout=5)
-    if "mono" in godot.name.lower():
-        test_dotnet(godot, catalog)
     report = {"status": "passed", "godot": str(godot), "stages": RESULTS,
               "source_sha256": {str(path.relative_to(ADDON)): hashlib.sha256(path.read_bytes()).hexdigest()
                                 for path in ADDON.rglob("*") if path.is_file()

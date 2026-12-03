@@ -177,7 +177,7 @@ Exported-build and on-device checks (Windows, Android, load/release memory) live
 
 - No remote catalog activation, hot replacement/unmount, download resume, label
   queries, content encryption or tracked-instance API.
-- The C# facade does not yet expose scopes, predownload or byte-level progress.
+- Neither the GDScript runtime nor the C# facade exposes download-byte progress.
 - File hashing and local copying are synchronous and need profiling with real packs.
 - Releasing an asset does not unmount a PCK, delete disk cache or immediately free
   native/C# memory retained elsewhere. Explicit release/disposal is recommended.

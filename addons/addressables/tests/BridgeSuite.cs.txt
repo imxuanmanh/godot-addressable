@@ -1,13 +1,19 @@
 // Copied to BridgeSuite.cs in an isolated .NET project by the test runner.
 // The .cs.txt suffix prevents the fixture from compiling into consuming applications.
-// Checks Inspector hints, typed/shared loading, cancellation and shutdown.
+// Checks runtime API parity, ownership, coroutine completion, cancellation and shutdown.
 using System;
 using System.Threading;
+using System.Threading.Tasks;
 using Godot;
 using GodotAddressables;
 
 public partial class BridgeSuite : Node
 {
+    private static void Check(bool condition, string message)
+    {
+        if (!condition) throw new Exception(message);
+    }
+
     [Export(PropertyHint.ResourceType, "AddressableReference")]
     public Resource? AssetReference { get; set; }
 
@@ -22,15 +28,22 @@ public partial class BridgeSuite : Node
             if (!inspectorHint) throw new Exception("Null C# reference field lost its Inspector type hint.");
             var catalog = Json.ParseString(FileAccess.GetFileAsString("res://catalog.json")).AsGodotDictionary();
             using var client = AddressablesClient.Create(this, catalog, useSourceAssets: true);
-            var script = GD.Load<GDScript>("res://addons/addressables/runtime/asset_reference.gd");
-            AssetReference = (Resource)script.New().AsGodotObject();
+            AssetReference = AssetReferenceFromPath();
+            Check(GodotAddressables.AssetReference.ResolveSource(AssetReference) == "res://fixtures/a.tscn",
+                "Reference source resolution failed.");
             AssetReference.Set("key", "asset/a");
-            AssetReference.Set("source_path", "res://fixtures/a.tscn");
             using var first = client.Load<PackedScene>(AssetReference);
             using var second = client.Load<PackedScene>("asset/a");
+            Check(first.Key == "asset/a" && first.Status == "loading" && first.GetResult() is null,
+                "Loading handle metadata/result was incorrect.");
             var scene = await first.GetAsync();
+            Check(first.IsDone && first.Status == "succeeded" && first.Error == "" && first.Progress == 1.0f,
+                "Successful handle metadata was incorrect.");
             if (scene != await second.GetAsync()) throw new Exception("C# handles did not share the resource.");
             first.Dispose();
+            Check(first.Status == "released" && first.IsDone && first.Progress == 1.0f
+                && first.Error.Length != 0 && first.GetResult() is null && first.Key == "asset/a"
+                && await first.WaitAsync() == first, "Released handle metadata/wait was incorrect.");
             if (await second.GetAsync() is null) throw new Exception("Other C# owner was released.");
             using var instance = scene.Instantiate();
             if (instance.GetNode<Sprite2D>("Body").Texture is null) throw new Exception("Missing imported texture.");
@@ -43,16 +56,45 @@ public partial class BridgeSuite : Node
                 throw new Exception("Cancellation was ignored.");
             }
             catch (OperationCanceledException) { }
+            Check(canceled.Status == "released", "Cancellation leaked the token.");
             using var wrong = client.Load<AudioStream>("asset/a");
+            await wrong.WaitAsync();
+            Check(wrong.Status == "failed" && wrong.Error.Contains("AudioStream") && wrong.GetResult() is null,
+                "Native type failure metadata was incorrect.");
             try
             {
                 await wrong.GetAsync();
                 throw new Exception("Wrong resource type was accepted.");
             }
             catch (InvalidOperationException) { }
+            using var explicitType = client.Load<Resource>(AssetReference, "AudioStream");
+            await explicitType.WaitAsync();
+            Check(explicitType.Status == "failed", "Explicit native type override was ignored.");
+            using var unknown = client.Load<Resource>("missing");
+            Check(await unknown.WaitAsync() == unknown && unknown.Status == "failed"
+                && unknown.Error.Contains("Unknown address"), "Failure wait should retain inspectable metadata.");
+            await CheckScopes(client);
+            Check(client.ThreadedRequests > 0
+                && client.ThreadedRequests == client.DebugSnapshot()["threaded_requests"].AsInt64(),
+                "Diagnostics counter did not match.");
+            await CheckDownloads(catalog, AssetReference);
             second.Dispose();
             instance.Free();
+            client.Close();
+            client.Close();
+            using var closed = client.Load<PackedScene>("asset/a");
+            Check(closed.IsDone && closed.Status == "failed", "Close did not stop acquisitions.");
+            Check(await client.GetDownloadSizeAsync(new Godot.Collections.Array { "asset/a" }) == -1
+                && (await client.DownloadDependenciesAsync(new Godot.Collections.Array { "asset/a" })).Length != 0,
+                "Closed async calls did not complete with their sentinel results.");
             await client.ShutdownAsync();
+            await client.ShutdownAsync();
+            try
+            {
+                client.Load<Resource>("asset/a");
+                throw new Exception("Disposed client accepted an acquisition.");
+            }
+            catch (ObjectDisposedException) { }
             GD.Print("PASS C# bridge suite");
             GetTree().Quit();
         }
@@ -61,5 +103,100 @@ public partial class BridgeSuite : Node
             GD.PushError("CHECK FAILED: " + exception);
             GetTree().Quit(1);
         }
+    }
+
+    private static Resource AssetReferenceFromPath()
+        => GodotAddressables.AssetReference.FromPath("res://fixtures/a.tscn");
+
+    private async Task CheckScopes(AddressablesClient client)
+    {
+        var owners = client.DebugSnapshot()["owners"].AsInt64();
+        using var scope = client.CreateScope();
+        using var reference = AssetReferenceFromPath();
+        reference.Set("key", "asset/a");
+        using var manual = scope.Acquire<PackedScene>(reference)!;
+        await manual.GetAsync();
+        Check(scope.GetHandle<PackedScene>("asset/a")?.GetResult() == manual.GetResult(),
+            "Scope lookup did not find manual reference acquisition.");
+        Check(await scope.LoadAllAsync(new Godot.Collections.Array { "asset/a", "asset/a" }),
+            "Duplicate scope batch failed.");
+        Check(client.DebugSnapshot()["owners"].AsInt64() == owners + 3, "Duplicate scope tokens lost ownership.");
+        using var badCast = scope.GetHandle<AudioStream>(reference)!;
+        Check(badCast.Status == "failed" && badCast.Error.Contains("AudioStream") && badCast.GetResult() is null,
+            "C# result type mismatch lacked diagnostics.");
+        Check(!await scope.LoadAllAsync(new Godot.Collections.Array { "asset/b", "missing" })
+            && client.DebugSnapshot()["owners"].AsInt64() == owners + 3,
+            "Failed batch did not preserve earlier batches.");
+        manual.Dispose();
+        Check(scope.GetHandle<PackedScene>(reference)?.Status == "succeeded", "Lookup retained a released token.");
+        scope.Dispose();
+        scope.Dispose();
+        Check(scope.Acquire<Resource>("asset/a") is null && scope.GetHandle<Resource>("asset/a") is null
+            && !await scope.LoadAllAsync(new Godot.Collections.Array { "asset/a" })
+            && client.DebugSnapshot()["owners"].AsInt64() == owners, "Scope closure leaked ownership.");
+        using var pending = client.CreateScope();
+        var batch = pending.LoadAllAsync(new Godot.Collections.Array { "asset/b" });
+        pending.Dispose();
+        Check(!await batch, "Disposing a pending scope batch did not finish with failure.");
+    }
+
+    private async Task CheckDownloads(Godot.Collections.Dictionary catalog, Resource reference)
+    {
+        var packs = catalog["packs"].AsGodotDictionary();
+        long expected = 0;
+        foreach (var value in packs.Values)
+        {
+            var pack = value.AsGodotDictionary();
+            var path = "user://addressables/" + pack["sha256"].AsString() + ".pck";
+            if (FileAccess.FileExists(path)) Check(DirAccess.RemoveAbsolute(path) == Error.Ok, "Cannot clear test cache.");
+            expected += pack["size"].AsInt64();
+        }
+        var keys = new Godot.Collections.Array { reference, "asset/b", "asset/a" };
+        var root = FileAccess.GetFileAsString("res://content_root.txt");
+        using var downloads = AddressablesClient.Create(this, catalog, root, allowLocalhostHttp: true);
+        Check(downloads.GetDownloadSize(keys) == expected && await downloads.GetDownloadSizeAsync(keys) == expected,
+            "Download size did not deduplicate the dependency closure.");
+        Check(downloads.GetDownloadSize(new Godot.Collections.Array { "missing" }) == -1
+            && await downloads.GetDownloadSizeAsync(new Godot.Collections.Array { "missing" }) == -1
+            && (await downloads.DownloadDependenciesAsync(new Godot.Collections.Array { "missing" })).Length != 0,
+            "Unknown predownload key did not return its error.");
+        var first = downloads.DownloadDependenciesAsync(keys);
+        var second = downloads.DownloadDependenciesAsync(keys);
+        Check(await first == "" && await second == "", "Concurrent predownload failed.");
+        Check(await downloads.GetDownloadSizeAsync(keys) == 0 && downloads.ThreadedRequests == 0
+            && downloads.DebugSnapshot()["owners"].AsInt64() == 0,
+            "Predownload acquired assets or did not fill cache.");
+        await downloads.ShutdownAsync();
+
+        // A fresh, unverified cache file forces the async size query through the worker path.
+        const string temporary = "user://hash-fixture.pck";
+        const int bytes = 8 * 1024 * 1024;
+        using (var file = FileAccess.Open(temporary, FileAccess.ModeFlags.Write))
+            file.StoreBuffer(new byte[bytes]);
+        var sha = FileAccess.GetSha256(temporary);
+        var cached = "user://addressables/" + sha + ".pck";
+        Check(DirAccess.RenameAbsolute(temporary, cached) == Error.Ok, "Cannot prepare hash fixture.");
+        var hashCatalog = new Godot.Collections.Dictionary
+        {
+            ["schema_version"] = 1,
+            ["assets"] = new Godot.Collections.Dictionary
+            {
+                ["hash"] = new Godot.Collections.Dictionary { ["path"] = "res://fixtures/a.tscn", ["pack"] = "hash" }
+            },
+            ["packs"] = new Godot.Collections.Dictionary
+            {
+                ["hash"] = new Godot.Collections.Dictionary
+                {
+                    ["file"] = "hash.pck", ["sha256"] = sha, ["size"] = bytes,
+                    ["files"] = new Godot.Collections.Array { "res://fixtures/a.tscn" }
+                }
+            }
+        };
+        using var hashing = AddressablesClient.Create(this, hashCatalog);
+        var size = hashing.GetDownloadSizeAsync(new Godot.Collections.Array { "hash" });
+        Check(!size.IsCompleted, "Hash fixture did not exercise asynchronous worker completion.");
+        await hashing.ShutdownAsync();
+        Check(size.IsCompleted && await size == -1, "Shutdown did not drain and cancel the cache hash task.");
+        Check(DirAccess.RemoveAbsolute(cached) == Error.Ok, "Cannot remove hash fixture.");
     }
 }

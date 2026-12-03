@@ -144,11 +144,22 @@ not build content, delete old outputs, install templates or publish artifacts.
 ### dotnet/AddressablesClient.cs
 
 Namespace GodotAddressables. AddressablesClient creates/owns a runtime child and
-offers typed Load, async shutdown and disposal. AssetHandle<T> adapts frame waits,
-cancellation and result casts to Task<T>. Failed/canceled waits dispose the token.
+offers typed Load, scopes, dependency size/predownload, diagnostics, close, async
+shutdown and disposal. AssetHandle<T> exposes status/result/progress and adapts
+frame waits, cancellation and result casts to Tasks. Failed/canceled GetAsync
+calls dispose the token; WaitAsync retains load failures for inspection.
+AssetScope delegates batch/rollback/lookup/ownership to the GDScript scope.
+AssetReference exposes path creation and UID-aware source resolution.
 All calls remain main-thread operations. The application owns returned Resource
 use, instances and token lifetimes; shared results must not be manually disposed
 as an ownership mechanism.
+
+### dotnet/task_bridge.gd
+
+Internal RefCounted coroutine adapter. Retains completion and result while C#
+awaits frames, covering both immediate and suspended GDScript calls. It lets the
+facade reuse runtime scope/download/shutdown behavior, including hash draining.
+Keep this script with the optional C# source.
 
 ## Test files
 

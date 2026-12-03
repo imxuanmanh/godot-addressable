@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Complete the C# runtime facade with scopes, dependency size/predownload,
+  diagnostics, close, reference helpers and handle status/progress/result access.
+  Delegate coroutine completion to GDScript, including cache-hash shutdown drain.
+- Exclude the linked testbed addon from the development host's C# compilation.
+
 - Use Godot .NET 4.6.3 and .NET SDK 8 for the development host; compile the
   existing C# facade from the root project without adding another demo.
 

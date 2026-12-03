@@ -5,7 +5,7 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
-    <!-- Generated fixture projects contain copies of the addon. -->
-    <Compile Remove="addons/**/.test_work/**/*.cs;addons/**/.test_tools/**/*.cs" />
+    <!-- Generated fixtures and the linked testbed addon duplicate the addon sources. -->
+    <Compile Remove="addons/**/.test_work/**/*.cs;addons/**/.test_tools/**/*.cs;testbed/**/*.cs" />
   </ItemGroup>
 </Project>

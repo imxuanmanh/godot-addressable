@@ -303,6 +303,16 @@ Every acquire creates a token even for duplicate keys; the operation is still
 shared. Deduplicate inputs if desired. A failed batch releases only its new
 tokens and retains earlier successful batches. Scopes do not clean up instances.
 
+The same ownership in C#:
+
+```csharp
+using var scope = assets.CreateScope();
+if (!await scope.LoadAllAsync(new Godot.Collections.Array { "prefabs/crate" }))
+    return;
+var scene = scope.GetHandle<PackedScene>("prefabs/crate")?.GetResult();
+// Keep scope alive while using scene; remove instances before leaving its using block.
+```
+
 ## 8. Textures and audio
 
 ```gdscript
@@ -325,7 +335,7 @@ signal closures and C# wrappers can retain a Resource after ownership reaches ze
 ## 9. Predownload before opening a feature
 
 ```gdscript
-var needed := assets.get_download_size(required_references)
+var needed := await assets.get_download_size_async(required_references)
 if needed < 0:
     push_error("Unknown catalog key.")
     return
@@ -336,10 +346,18 @@ if not issue.is_empty():
 # Acquire handles only when the feature actually needs Resources.
 ```
 
-Predownload verifies disk cache without mounting or keeping asset RAM. Size/hash
-queries are synchronous and should not run every frame. Handle.progress is not
-download-byte progress. This API is currently GDScript-only; the C# facade does
-not wrap predownload or scopes.
+Predownload verifies disk cache without mounting or keeping asset RAM. Prefer
+async size queries so cache hashing runs on a worker thread. Handle.progress is
+not download-byte progress.
+
+```csharp
+var keys = new Godot.Collections.Array { "prefabs/crate" };
+var needed = await assets.GetDownloadSizeAsync(keys); // -1 for an unknown key.
+if (needed < 0) return;
+var issue = await assets.DownloadDependenciesAsync(keys);
+if (issue.Length != 0) throw new InvalidOperationException(issue);
+// Acquire handles when the feature needs Resources.
+```
 
 ## 10. Build and checked export from the command line
 

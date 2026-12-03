@@ -47,7 +47,7 @@ Native Linux/macOS/mobile coverage is not established by this runner today.
 | Failure cases | Invalid metadata/URLs, bad response/content, cancellation/timeout/collision behavior |
 | Export | Optional sources excluded, catalog injected, exported base pack can use delivered content |
 | Stale state | Changed sources trigger export errors and checked wrapper failure |
-| C# | Bridge compilation, generic results, cancellation/disposal and shutdown |
+| C# | Bridge compilation, references, typed handle status/results, cancellation, scope batches/rollback, dependency size/predownload over loopback, diagnostics, close and shutdown during cache hashing |
 
 Inspect individual suites for exact assertions; this table is not a claim of
 production-scale load or device coverage. Source-mode checks cannot replace

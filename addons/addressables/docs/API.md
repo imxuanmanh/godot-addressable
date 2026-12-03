@@ -56,7 +56,7 @@ only when no pack delivery is required. `use_source_assets` skips PCK preparatio
 for development, but still requires catalog entries and source resources.
 
 `allow_localhost_http` permits only HTTP localhost/127.0.0.1 test URLs. It is not
-a production HTTP override. The optional C# facade does not expose this switch.
+a production HTTP override. C# exposes it as `Create(..., allowLocalhostHttp: true)`.
 Successful configuration sets `process_mode = Node.PROCESS_MODE_ALWAYS`.
 
 ### load_asset
@@ -238,9 +238,17 @@ is `Resource` with the AddressableReference hint, because the target class is GD
 ```csharp
 public static AddressablesClient Create(Node parent,
     Godot.Collections.Dictionary catalog,
-    string contentRoot = "", bool useSourceAssets = false);
-public AssetHandle<T> Load<T>(Resource reference) where T : Resource;
-public AssetHandle<T> Load<T>(string key) where T : Resource;
+    string contentRoot = "", bool useSourceAssets = false,
+    bool allowLocalhostHttp = false);
+public AssetHandle<T> Load<T>(Resource reference, string? expectedType = null) where T : Resource;
+public AssetHandle<T> Load<T>(string key, string? expectedType = null) where T : Resource;
+public AssetScope CreateScope();
+public long GetDownloadSize(Godot.Collections.Array references);
+public Task<long> GetDownloadSizeAsync(Godot.Collections.Array references);
+public Task<string> DownloadDependenciesAsync(Godot.Collections.Array references);
+public Godot.Collections.Dictionary DebugSnapshot();
+public long ThreadedRequests { get; }
+public void Close();
 public Task ShutdownAsync();
 public void Dispose();
 ```
@@ -248,23 +256,43 @@ public void Dispose();
 `Create` adds/configures a runtime child and throws `InvalidOperationException`
 on a configuration issue. The parent must already be live and outlive consumers.
 `Load` returns a new token; loading/type failures surface when awaiting it.
-Loading through a disposed client throws `ObjectDisposedException`.
+The optional `expectedType` overrides the inferred native type; C# still checks T.
+Loading through a disposed client throws `ObjectDisposedException`, as do other
+service methods except idempotent shutdown/disposal.
+
+The size/download methods accept a Godot Array of keys, reference resources, or
+both, preserving GDScript's dependency deduplication and sentinel results (`-1`
+or a nonempty error string). Size values use `long`. Prefer the async size query
+to avoid hashing on the main thread. Predownload does not acquire or mount assets;
+there is no per-call cancellation token. `Close` cancels the shared store and
+invalidates results without freeing the Node; later loads return failed tokens.
+Diagnostics have the same fields and limits as `debug_snapshot()` above.
 
 `ShutdownAsync` marks the client disposed, closes, awaits pending work and
-queue-frees its Node. A second call returns immediately; it does not join the
+queue-frees its Node, including waiting for cache-hash workers. A second call returns immediately; it does not join the
 first task. Callers still clean instances/tokens. `Dispose` closes and queue-frees
 without awaiting and can invoke a blocking fallback; prefer asynchronous shutdown.
 
 ```csharp
 public sealed class AssetHandle<T> : IDisposable where T : Resource
 {
+    public string Key { get; }
     public bool IsDone { get; }
+    public string Status { get; }
+    public string Error { get; }
+    public float Progress { get; }
+    public T? GetResult();
+    public Task<AssetHandle<T>> WaitAsync(CancellationToken cancellationToken = default);
     public Task<T> GetAsync(CancellationToken cancellationToken = default);
     public void Dispose();
 }
 ```
 
-`GetAsync` returns a borrowed `T`. Native classes are checked by GDScript; custom
+Handle properties and `GetResult` preserve the GDScript contracts, including
+released state after disposal. C# type mismatches also report `failed` with an
+error. `WaitAsync` returns this token on success, failure or release without
+throwing for load failure; cancellation disposes it and throws. `GetAsync` returns
+a borrowed `T`. Native classes are checked by GDScript; custom
 C# Resource classes receive an additional C# type check. Failure/cancellation
 automatically disposes the token and throws `InvalidOperationException`,
 `OperationCanceledException` or `ObjectDisposedException` as appropriate.
@@ -272,8 +300,34 @@ automatically disposes the token and throws `InvalidOperationException`,
 Canceling one token does not cancel another `Load` token. Multiple `GetAsync`
 calls on the same token share ownership, so they are not independent consumers.
 Keep Godot API calls on the main thread; do not use Task.Run or resume on a worker.
-Scopes, predownload, diagnostics and byte progress are not exposed by this facade.
-Do not assume a raw GDScript coroutine returned by `Call` is a .NET Task.
+
+```csharp
+public sealed class AssetScope : IDisposable
+{
+    public AssetHandle<T>? Acquire<T>(Variant reference, string? expectedType = null) where T : Resource;
+    public Task<bool> LoadAllAsync(Godot.Collections.Array references);
+    public AssetHandle<T>? GetHandle<T>(Variant reference) where T : Resource;
+    public void Dispose();
+}
+```
+
+Scope methods delegate to the GDScript scope: batches start before waiting,
+failed batches roll back only their new tokens, and duplicate inputs retain
+separate ownership. `Acquire` and `GetHandle` accept a key or reference and return
+null after scope disposal; `LoadAllAsync` returns false. `GetHandle` wraps an
+existing token; disposing that wrapper releases the scope's same acquisition.
+Scope disposal also invalidates wrappers returned earlier. `GetHandle<T>` adds a
+C# cast when inspecting results; batch validation uses each reference/catalog's
+native type. Scopes own tokens, not scene instances.
+
+`AssetReference.FromPath(string path) -> Resource` and
+`AssetReference.ResolveSource(Resource reference) -> string` expose the GDScript
+reference utilities. Metadata remains on the lightweight Resource's `key`,
+`expected_type` and `source_path` properties, accessed through `Get`/`Set`.
+
+The internal `dotnet/task_bridge.gd` adapts coroutine completion to Tasks; keep
+it with the C# source when installing the facade. A raw GDScript coroutine
+returned by `Call` is not a .NET Task. Neither language exposes download-byte progress.
 
 ## Command-line tools
 
